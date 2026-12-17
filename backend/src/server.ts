@@ -5,7 +5,9 @@ import { config } from "./config";
 import { prisma } from "./db";
 import { startIndexer } from "./indexer";
 import { createShutdownHandler } from "./lib/shutdown";
-import { startCleanupJob } from "./lib/cleanup";
+import { startCleanupJob, type CleanupTargetStore } from "./lib/cleanup";
+import { startArchiveJob } from "./lib/archiver";
+import { IndexerLeaseManager, createPrismaLeaseStore } from "./lib/indexerLease";
 import { startWebhookRetryWorker } from "./lib/webhooks";
 import { startReconciliationJob } from "./lib/reconciliation";
 import { verifyContractConfigurationSync } from "./lib/contractFreshness";import {
@@ -67,13 +69,58 @@ async function main() {
   // The handle is what a SIGTERM uses to clear the polling interval.
   const indexer = startIndexer();
 
-  // Housekeeping: delete expired AuthNonce and UserSession rows periodically.
+  // Housekeeping retention cleanup (issues #239, #554). A cross-replica lease
+  // elects one leader so replicas do not duplicate sweeps.
+  const leaseDefaults = {
+    ttlMs: config.INDEXER_LEASE_TTL_MS,
+    heartbeatMs: Math.min(
+      config.INDEXER_LEASE_HEARTBEAT_MS,
+      Math.max(250, Math.floor(config.INDEXER_LEASE_TTL_MS / 2)),
+    ),
+    log: (message: string) => console.warn(message),
+  };
+  const cleanupLease = new IndexerLeaseManager({
+    store: createPrismaLeaseStore(prisma),
+    network: "internal",
+    contractIds: ["cleanup"],
+    ...leaseDefaults,
+  });
+  await cleanupLease.acquire();
+  cleanupLease.start();
   const cleanup = startCleanupJob({
     stores: {
-      authNonce: prisma.authNonce,
-      userSession: prisma.userSession,
+      authNonce: prisma.authNonce as unknown as CleanupTargetStore,
+      userSession: prisma.userSession as unknown as CleanupTargetStore,
+      emailVerificationToken: prisma.emailVerificationToken as unknown as CleanupTargetStore,
+      webhookDelivery: prisma.webhookDelivery as unknown as CleanupTargetStore,
     },
     intervalMs: config.CLEANUP_INTERVAL_MS,
+    batchSize: config.CLEANUP_BATCH_SIZE,
+    webhookSuccessRetentionDays: config.WEBHOOK_DELIVERY_SUCCESS_RETENTION_DAYS,
+    webhookDeadLetterRetentionDays: config.WEBHOOK_DELIVERY_DEAD_LETTER_RETENTION_DAYS,
+    isLeader: () => cleanupLease.isLeader,
+  });
+
+  // Scheduled soft-archival of terminal jobs (issue #553). Disabled unless
+  // ARCHIVE_INTERVAL_MS > 0; runs on one leader replica at a time.
+  let archiveLease: IndexerLeaseManager | null = null;
+  if (config.ARCHIVE_INTERVAL_MS > 0) {
+    archiveLease = new IndexerLeaseManager({
+      store: createPrismaLeaseStore(prisma),
+      network: "internal",
+      contractIds: ["archive"],
+      ...leaseDefaults,
+    });
+    await archiveLease.acquire();
+    archiveLease.start();
+  }
+  const archive = startArchiveJob({
+    intervalMs: config.ARCHIVE_INTERVAL_MS,
+    retentionDays: config.ARCHIVE_RETENTION_DAYS,
+    batchSize: config.ARCHIVE_BATCH_SIZE,
+    dryRun: config.ARCHIVE_DRY_RUN,
+    encryptionKey: config.ARCHIVE_ENCRYPTION_KEY,
+    isLeader: () => (archiveLease ? archiveLease.isLeader : true),
   });
 
   // Automated webhook delivery retry worker with exponential backoff (issue #379)
@@ -89,10 +136,13 @@ async function main() {
       : { stop: () => undefined };
 
   const shutdown = createShutdownHandler({
-    stopIndexer: () => {
+    stopIndexer: async () => {
       cleanup.stop();
       webhookRetry.stop();
       reconciliation.stop();
+      archive.stop();
+      await cleanupLease.stop();
+      if (archiveLease) await archiveLease.stop();
       return indexer.stop();
     },
     closeServer: () =>

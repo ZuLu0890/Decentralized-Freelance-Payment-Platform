@@ -82,6 +82,8 @@ model Job {
   createdAt DateTime  @default(now())
   updatedAt DateTime  @updatedAt
   expiresAt DateTime?
+  /// Set by the soft-archive worker; archived jobs remain readable/restorable (#553).
+  archivedAt DateTime?
 
   // GET /api/jobs: `WHERE status = ? ORDER BY createdAt DESC LIMIT/OFFSET`.
   // A composite index serves filter + ordering in one range scan (issue #92).
@@ -94,6 +96,7 @@ model Job {
   // which GIN serves and a btree on an array column would not.
   @@index([tags(ops: ArrayOps)], type: Gin)
   @@index([isVerified])
+  @@index([archivedAt])
 }
 
 enum JobStatus {
@@ -313,17 +316,20 @@ enum DisputeStatus {
 /// One indexed arbitrator approval vote, unique per (dispute, panel version,
 /// arbitrator) exactly like the contract's Proposal key (#501).
 model DisputeApproval {
-  id                String   @id @default(cuid())
-  disputeId         String
-  dispute           Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
-  eventId           String?  @unique
-  arbitratorAddress String
-  panelVersion      Int      @default(0)
-  ledger            Int?
-  txHash            String?
-  createdAt         DateTime @default(now())
+  id              String   @id @default(cuid())
+  disputeId       String
+  dispute         Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
+  eventId         String?  @unique
+  arbitrator      String
+  panelVersion    Int      @default(0)
+  clientShare     Decimal  @default(0) @db.Decimal(36, 18)
+  freelancerShare Decimal  @default(0) @db.Decimal(36, 18)
+  ledger          BigInt?
+  txHash          String?
+  approvedAt      DateTime @default(now())
+  createdAt       DateTime @default(now())
 
-  @@unique([disputeId, panelVersion, arbitratorAddress])
+  @@unique([disputeId, panelVersion, arbitrator])
   @@index([disputeId])
 }
 
@@ -346,33 +352,6 @@ model DisputeEvidence {
   // Reads are "this dispute's evidence, oldest first", cursor-paginated on
   // (createdAt, id).
   @@index([disputeId, createdAt, id])
-}
-
-// ---------------------------------------------------------------------------
-// DisputeApproval — indexed arbitrator votes (#519)
-//
-// Each `approved` event emitted by the dispute contract is persisted here so
-// the API and UI can show real voting progress and an audit trail instead of
-// hardcoding counts. Unique per (dispute, panel version, arbitrator): a vote
-// changed within the same panel version updates the row, while a panel rotation
-// creates a new version and therefore fresh, independently auditable votes.
-// ---------------------------------------------------------------------------
-model DisputeApproval {
-  id              String   @id @default(cuid())
-  disputeId       String
-  dispute         Dispute  @relation(fields: [disputeId], references: [id], onDelete: Cascade)
-  panelVersion    Int
-  arbitrator      String
-  clientShare     Decimal  @db.Decimal(36, 18)
-  freelancerShare Decimal  @db.Decimal(36, 18)
-  eventId         String   @unique
-  txHash          String?
-  ledger          BigInt
-  approvedAt      DateTime
-  createdAt       DateTime @default(now())
-
-  @@unique([disputeId, panelVersion, arbitrator])
-  @@index([disputeId, panelVersion])
 }
 
 // ---------------------------------------------------------------------------

@@ -25,6 +25,7 @@ import { notificationsRouter } from "./routes/notifications";
 import { milestonesRouter } from "./routes/milestones";
 import { webhooksRouter } from "./routes/webhooks";
 import { adminIndexerRouter } from "./routes/adminIndexer";
+import { adminArchiveRouter } from "./routes/adminArchive";
 import { messagesRouter } from "./routes/messages";
 import { configureMessageBus } from "./lib/messageBus";
 import { configureStreamTicketStore } from "./lib/streamTickets";
@@ -281,6 +282,7 @@ export async function createApp() {
   app.use("/api/notifications", notificationsRouter);
   app.use("/api/webhooks", webhooksRouter);
   app.use("/api/admin/indexer", adminIndexerRouter);
+  app.use("/api/admin/archive", adminArchiveRouter);
   app.use("/api/messages", messagesRouter);
   app.use("/api/telemetry", telemetryRouter);
 

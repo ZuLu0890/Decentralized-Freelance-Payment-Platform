@@ -102,6 +102,16 @@ const baseSchema = z.object({
   METRICS_PASSWORD: z.string().optional(),
   METRICS_TOKEN: z.string().optional(),
   CLEANUP_INTERVAL_MS: z.coerce.number().int().min(0).default(15 * 60 * 1000),
+  // Cleanup retention policy (issue #554)
+  CLEANUP_BATCH_SIZE: z.coerce.number().int().positive().default(500),
+  WEBHOOK_DELIVERY_SUCCESS_RETENTION_DAYS: z.coerce.number().int().nonnegative().default(30),
+  WEBHOOK_DELIVERY_DEAD_LETTER_RETENTION_DAYS: z.coerce.number().int().nonnegative().default(90),
+  // Historical job archival scheduler (issue #553; 0 disables the worker)
+  ARCHIVE_INTERVAL_MS: z.coerce.number().int().min(0).default(0),
+  ARCHIVE_RETENTION_DAYS: z.coerce.number().int().positive().default(365),
+  ARCHIVE_BATCH_SIZE: z.coerce.number().int().positive().default(50),
+  ARCHIVE_DRY_RUN: strictBoolean(false),
+  ARCHIVE_ENCRYPTION_KEY: z.string().optional(),
   DATABASE_POOL_SIZE: z.coerce.number().int().positive().default(10),
   DATABASE_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
   REPLICA_URL: optionalHttpUrl,

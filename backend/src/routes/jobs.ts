@@ -135,6 +135,8 @@ jobsRouter.get("/", async (req, res, next) => {
       // Cancelled jobs are withdrawn, not open work: hide them from the
       // default listing (issue #81). They stay reachable by id, and an
       // explicit `?status=CANCELLED` still lists them for history/audit.
+      // Soft-archived jobs stay readable by id but never appear in active listings (#553).
+      archivedAt: null,
       ...(status ? { status } : { status: { not: "CANCELLED" as const } }),
       ...(asset ? { asset } : {}),
       ...(client ? { client: { stellarAddress: client } } : {}),

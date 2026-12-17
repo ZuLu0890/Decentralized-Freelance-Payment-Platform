@@ -534,7 +534,8 @@ export default function JobDetail() {
 
   // Dispute action state always keys off the confirmed on-chain dispute id,
   // never the escrow id (issue #511).
-  const isPanelArbitrator = publicKey !== null && panelArbitrators.includes(publicKey);
+  const isPanelArbitrator =
+    publicKey !== null && panelArbitrators !== null && panelArbitrators.includes(publicKey);
   const approvePending =
     confirmedOnChainDisputeId !== null &&
     isPending("dispute", confirmedOnChainDisputeId.toString());
@@ -769,7 +770,7 @@ export default function JobDetail() {
     if (!publicKey) return;
     setSplitSuccessNote(null);
     setSplitError(null);
-    if (!panelArbitrators.includes(publicKey)) {
+    if (!panelArbitrators || !panelArbitrators.includes(publicKey)) {
       setSplitError("Only an arbitrator panel member can approve a split.");
       return;
     }
@@ -809,7 +810,7 @@ export default function JobDetail() {
     setResolveError(null);
     setResolveNote(null);
 
-    if (!panelArbitrators.includes(publicKey)) {
+    if (!panelArbitrators || !panelArbitrators.includes(publicKey)) {
       setResolveError("Only an arbitrator panel member can finalize this dispute.");
       return;
     }
@@ -1643,34 +1644,7 @@ export default function JobDetail() {
                   </div>
                 )}
 
-                <div className="dispute-voting-progress">
-                  <p>
-                    <strong>Approval Progress:</strong>{" "}
-                    <span className="badge badge-active">
-                      {disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? `${disputeThreshold} of ${disputeThreshold} approvals`
-                        : `${disputeRecord?.status === "UnderReview" ? 1 : 0} of ${disputeThreshold} approvals required`}
-                    </span>{" "}
-                    ({disputeThreshold} of {panelArbitrators.length > 0 ? panelArbitrators.length : 1} panel members required)
-                  </p>
-                  <progress
-                    value={
-                      disputeRecord?.status === "Resolved" || (disputeRecord?.status === "UnderReview" && disputeThreshold === 1)
-                        ? disputeThreshold
-                        : disputeRecord?.status === "UnderReview"
-                        ? 1
-                        : 0
-                    }
-                    max={disputeThreshold}
-                    style={{ width: "100%", height: "8px" }}
-                  />
-                </div>
-
-                {disputeRecord?.status === "Resolved" && (
-                  <p className="alert alert-success" role="status">
-                    Resolution threshold reached ({disputeThreshold} of {disputeThreshold} approvals). Dispute resolution confirmed.
-                  </p>
-                ) : panelError ? (
+                {panelError ? (
                   <div role="alert" className="alert alert-error">
                     Could not read arbitration panel configuration: {panelError}{" "}
                     <button
@@ -1929,6 +1903,8 @@ export default function JobDetail() {
                     </>
                   )}
                 </div>
+                      </>
+                    ) : null}
               </div>
 
               {/* Notes and attachments the parties submitted (#78). The

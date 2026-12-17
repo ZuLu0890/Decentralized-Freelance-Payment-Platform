@@ -403,60 +403,117 @@ The chat stream is `GET /api/messages/:jobId/stream`. Browsers obtain a short-li
 
 ---
 
-## 5. Database Maintenance & Historical Archiving
+## 5. Database Maintenance, Retention & Soft Archiving
 
-As platform volume scales, operational tables (`Job`, `Milestone`, `Deliverable`, `Message`, `ChainEvent`, and `Proposal`) grow continuously. Unpruned historical records lead to PostgreSQL B-tree index bloat, increased buffer cache churn, and degraded performance for queries filtering live, active jobs (issue #272).
+Operational tables grow continuously. Two scheduled jobs keep them bounded
+without sacrificing audit data or reputation history:
 
-### Archiving Schema & Cold Storage (`ArchivedJob`)
+- **Retention cleanup** removes expired credentials and old webhook deliveries.
+- **Soft archival** marks old completed/refunded jobs as archived and stores a
+  PII-minimized snapshot. It never hard-deletes the live job graph.
 
-Completed and refunded jobs past their operational retention window (default: 365 days) are moved to cold archive storage (`ArchivedJob` model). 
+### Retention Cleanup (issues #239, #554)
 
-Each archive entry captures a full relational JSON snapshot (`archiveData`) containing:
-- Root job attributes, client and freelancer IDs, asset, and total amount.
-- Milestones with original amounts, descriptions, and release progress.
-- Attached deliverables and off-chain file records.
-- Participant communication history (`Message` records).
-- Submitted freelancer proposals and proposed rates.
-- Arbitrated dispute records and approved settlement shares.
-- Mutual reputation ratings and scores.
-- Associated on-chain transaction hashes and event logs (`ChainEvent`).
+`backend/src/lib/cleanup.ts` runs on the leader replica (guarded by the
+`IndexerLease` lease with contract id `cleanup`) and deletes rows in bounded
+primary-key batches:
+
+| Table | Deleted when | Notes |
+|---|---|---|
+| `AuthNonce` | `expiresAt < now` | 60-second nonces that were never used |
+| `UserSession` | `expiresAt < now` | sessions that were never logged out |
+| `EmailVerificationToken` | `expiresAt < now` | expired verification secrets |
+| `WebhookDelivery` (`SUCCESS`) | `updatedAt` older than success retention | safe completed deliveries |
+| `WebhookDelivery` (`DEAD_LETTER`) | `updatedAt` older than dead-letter retention | terminal failures |
+
+`PENDING_RETRY` deliveries are **never** deleted by cleanup, so the retry worker
+cannot lose a delivery that may still be replayed. Deleted row counts are
+logged and exported as `freelance_cleanup_deleted_rows_total{target=...}`.
+
+Configuration (see `backend/.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CLEANUP_INTERVAL_MS` | `900000` (15 min) | Sweep interval. `0` disables the scheduled job. |
+| `CLEANUP_BATCH_SIZE` | `500` | Rows selected/deleted per batch. |
+| `WEBHOOK_DELIVERY_SUCCESS_RETENTION_DAYS` | `30` | Retention for `SUCCESS` deliveries. |
+| `WEBHOOK_DELIVERY_DEAD_LETTER_RETENTION_DAYS` | `90` | Retention for `DEAD_LETTER` deliveries. |
+
+### Soft Archiving & Restore (issues #272, #553)
+
+Completed and refunded jobs older than `ARCHIVE_RETENTION_DAYS` (default 365)
+are **soft-archived**:
+
+1. `Job.archivedAt` is set, hiding the job from active listings while keeping it
+   readable by id.
+2. An `ArchivedJob` row is upserted with an auditable JSON snapshot
+   (`archiveData`, schema version 2) and PII minimization: message bodies,
+   proposal cover letters, rating comments and private attachment URLs are
+   redacted, while financial, status, rating scores and chain-event data stay.
+3. No relational rows are deleted. `Rating` rows remain in place, so
+   reputation aggregates and history never drift.
+4. Rating, milestone, deliverable, message, proposal, dispute, saved-job and
+   notification rows stay linked to the live job and become fully visible again
+   on restore.
+
+Each job is claimed and archived in one retryable transaction
+(`where: { id, archivedAt: null }`), so concurrent workers cannot duplicate an
+archive and already-archived jobs are skipped idempotently. Errors are recorded
+per job without stopping the rest of the batch.
+
+**Restore** clears `Job.archivedAt` and removes the `ArchivedJob` row in one
+transaction. The live graph and ratings were never removed, so the round-trip is
+complete.
+
+**Admin API** (requires `requireAuth` plus an address in
+`INDEXER_ADMIN_ADDRESSES`):
+
+- `GET /api/admin/archive?limit=&offset=&status=&clientId=&freelancerId=` — list archived jobs
+- `GET /api/admin/archive/:id` — read one archive snapshot
+- `POST /api/admin/archive/:id/restore` — restore a job (clears `archivedAt`)
+- `POST /api/admin/archive/run` — bounded archive pass (`dryRun: true` supported)
+
+**Scheduler configuration** (`backend/.env.example`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `ARCHIVE_INTERVAL_MS` | `0` | Sweep interval. `0` disables the scheduled worker (CLI/API still work). |
+| `ARCHIVE_RETENTION_DAYS` | `365` | Minimum age (`updatedAt`) before a terminal job is eligible. |
+| `ARCHIVE_BATCH_SIZE` | `50` | Jobs processed per batch (max 100 batches per run). |
+| `ARCHIVE_DRY_RUN` | `false` | Log eligibility without writing when `true`. |
+| `ARCHIVE_ENCRYPTION_KEY` | unset | Required for encrypted disk exports (32 bytes as 64 hex chars, base64, or 32 UTF-8 chars). |
+
+The scheduled worker runs under an `IndexerLease` (contract id `archive`) so
+only one replica archives at a time, and never overlaps itself.
 
 ### Archival CLI Script (`scripts/archive_historical_jobs.ts`)
 
-The maintenance CLI script scans for jobs with terminal statuses (`COMPLETED`, `REFUNDED`) whose `updatedAt` exceeds the retention cutoff date.
-
 ```bash
-# Preview eligible jobs older than 365 days without making database changes
+# Preview eligible jobs older than 365 days without database writes
 npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --dry-run
 
-# Archive completed/refunded jobs older than 180 days in batches of 100, saving JSON files to disk
+# Soft-archive completed/refunded jobs older than 180 days in batches of 100
 npx --prefix backend tsx ../scripts/archive_historical_jobs.ts \
   --retention-days 180 \
-  --batch-size 100 \
+  --batch-size 100
+
+# Encrypted export to disk (AES-256-GCM, async write, file mode 0600, dir 0700)
+ARCHIVE_ENCRYPTION_KEY=<32-byte-key> \
+  npx --prefix backend tsx ../scripts/archive_historical_jobs.ts \
   --export-dir ./archives/2026
+
+# Operator read / restore / list / export
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --list
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --show <jobId>
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --restore <jobId>
+npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --export <jobId> --export-dir ./archives/2026
 ```
 
-#### Foreign Key Pruning Order
-
-PostgreSQL enforces relational foreign key constraints across jobs and dependent entities. To prevent foreign key constraint violations during deletion, each archived job is processed in an isolated transaction executing cascade deletions in the following strict dependency order:
-
-1. `Deliverable` records (attached to milestone IDs)
-2. `Milestone` records (attached to `jobId`)
-3. `Message` records (conversation between participants)
-4. `Proposal` records (submitted applications)
-5. `Dispute` records (arbitration cases)
-6. `Rating` records (job reputation feedback)
-7. `SavedJob` records (bookmarks)
-8. `Notification` records (job-specific alert records)
-9. Root `Job` record
-
-### Scheduled Archiving (Cron Job)
-
-In production container environments (Render/Railway/VPS), run the archival script as a recurring cron job (e.g., weekly at 02:00 UTC on Sundays):
-
-```cron
-0 2 * * 0 cd /app && npx --prefix backend tsx ../scripts/archive_historical_jobs.ts --retention-days 365 --batch-size 250 >> /var/log/job-archiving.log 2>&1
-```
+Plaintext disk snapshots are not supported. Disk exports are encrypted with
+AES-256-GCM and written asynchronously with owner-only permissions; the
+encryption key must be supplied via `ARCHIVE_ENCRYPTION_KEY` and never
+committed. Archived jobs remain readable through the admin API and CLI even if
+no local export is written.
 
 ### High-Volume Partitioning Strategy (`ChainEvent` & `Message`)
 

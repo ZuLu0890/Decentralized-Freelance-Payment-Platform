@@ -1014,6 +1014,8 @@ const EVENT_AMOUNT_FIELDS: Record<string, string[]> = {
   // The two shares are what the ruling actually distributed.
   resolved: ["client_share", "freelancer_share"],
   dispute_resolved: ["client_share", "freelancer_share"],
+  // An arbitrator approval proposes the same split (#519).
+  approved: ["client_share", "freelancer_share"],
 };
 
 /** A new `ChainEvent` row: how an indexed event is stored for a history view. */
@@ -1860,102 +1862,6 @@ export async function handleRaised(
 }
 
 
-/**
- * The slice of prisma `handleApproved` writes through (#519).
- */
-export interface ApprovalStores {
-  dispute: {
-    findUnique(args: {
-      where: { onChainId: bigint };
-      select?: { id: true };
-    }): Promise<{ id: string } | null>;
-  };
-  disputeApproval?: {
-    upsert(args: {
-      where: {
-        disputeId_panelVersion_arbitrator: {
-          disputeId: string;
-          panelVersion: number;
-          arbitrator: string;
-        };
-      };
-      create: Record<string, unknown>;
-      update: Record<string, unknown>;
-    }): Promise<unknown>;
-  };
-}
-
-/**
- * Persist an on-chain `approved` event (#519).
- *
- * Keyed uniquely by `(dispute, panelVersion, arbitrator)` so replaying the same
- * event (or a later vote change within one panel version) is idempotent, while
- * a panel rotation produces a new `panelVersion` and retains both records.
- */
-export async function handleApproved(
-  db: ApprovalStores,
-  data: Record<string, unknown>,
-  event?: ContractEventLike,
-): Promise<void> {
-  const disputeId = asBigInt(data.dispute_id);
-  const panelVersion = asNumber(data.panel_version);
-  const arbitrator = asAddress(data.arbitrator);
-  const clientShare = asBigInt(data.client_share);
-  const freelancerShare = asBigInt(data.freelancer_share);
-  if (
-    disputeId === null ||
-    panelVersion === null ||
-    arbitrator === null ||
-    clientShare === null ||
-    freelancerShare === null
-  ) {
-    return;
-  }
-  if (!db.disputeApproval) return;
-
-  const dispute = await db.dispute.findUnique({
-    where: { onChainId: disputeId },
-    select: { id: true },
-  });
-  if (!dispute) {
-    throw new Error(
-      `unlinked dispute: no dispute found for on-chain id ${disputeId} (approved event)`,
-    );
-  }
-
-  const ledger = event?.ledger ?? 0;
-  const closedAt = event?.ledgerClosedAt ? new Date(event.ledgerClosedAt) : null;
-  const approvedAt =
-    closedAt && !Number.isNaN(closedAt.getTime()) ? closedAt : new Date();
-  const eventId =
-    event?.id ?? `${ledger}-approved-${disputeId}-${panelVersion}-${arbitrator}`;
-  const common = {
-    clientShare: clientShare.toString(),
-    freelancerShare: freelancerShare.toString(),
-    eventId,
-    txHash: event?.txHash ?? null,
-    ledger: BigInt(ledger),
-    approvedAt,
-  };
-
-  await db.disputeApproval.upsert({
-    where: {
-      disputeId_panelVersion_arbitrator: {
-        disputeId: dispute.id,
-        panelVersion,
-        arbitrator,
-      },
-    },
-    create: {
-      disputeId: dispute.id,
-      panelVersion,
-      arbitrator,
-      ...common,
-    },
-    update: common,
-  });
-}
-
 // ---------------------------------------------------------------------------
 // Dispute approvals + configuration events (#501)
 // ---------------------------------------------------------------------------
@@ -2028,17 +1934,28 @@ async function recordConfigEvent(
   }
 }
 
+function isIndexerStoreArg(value: unknown): value is IndexerStore {
+  return Boolean(value && typeof value === "object" && "dispute" in value);
+}
+
 /**
  * `approved` — an arbitrator recorded an approval vote for the dispute's
  * proposed split. The event carries `dispute_id` in topic[1] and the arbitrator
- * in the data map; no escrow id. Idempotent per event id and per
- * (dispute, panel version, arbitrator), matching the contract's Proposal key.
+ * (plus the proposed shares) in the data map; no escrow id.
+ *
+ * Persists the vote keyed by (dispute, panel version, arbitrator), updates the
+ * dispute's approval progress once per arbitrator, and is idempotent when an
+ * event is replayed. Accepts either `(data, store, event)` (the dispatch call
+ * shape) or `(store, data, event)` for older direct callers.
  */
 export async function handleApproved(
-  data: Record<string, unknown>,
-  store: IndexerStore,
+  first: Record<string, unknown> | IndexerStore,
+  second: IndexerStore | Record<string, unknown>,
   event?: ContractEventLike,
 ): Promise<void> {
+  const firstIsStore = isIndexerStoreArg(first);
+  const data = (firstIsStore ? second : first) as Record<string, unknown>;
+  const store = (firstIsStore ? first : second) as IndexerStore;
   const disputeId = asBigInt(data.dispute_id);
   const arbitrator = asAddress(data.arbitrator);
   if (disputeId === null || arbitrator === null) return;
@@ -2060,20 +1977,27 @@ export async function handleApproved(
   } catch {
     dispute = null;
   }
-  if (!dispute) return;
+  if (!dispute) {
+    throw new Error(
+      `unlinked dispute: no dispute found for on-chain id ${disputeId} (approved event)`,
+    );
+  }
   if (dispute.status === "RESOLVED" || dispute.status === "REFUNDED") return;
-
+  // This exact event was already applied (the approval-row upsert below stays
+  // idempotent by its composite key for replays that do reach it).
   if (event?.id && dispute.lastApprovalEventId === event.id) return;
+
   const currentApproved: string[] = Array.isArray(dispute.approvedBy)
     ? [...dispute.approvedBy]
     : [];
-  // One vote per arbitrator per panel version. A replay from the same address
-  // in the same panel version is a duplicate, even without a recorded event id.
-  if (currentApproved.includes(arbitrator)) return;
+  const duplicateVote = currentApproved.includes(arbitrator);
 
   const config = await readDisputeConfig(store);
   const panelVersion =
-    typeof dispute.panelVersion === "number" ? dispute.panelVersion : Number(config?.panelVersion ?? 0);
+    asNumber(data.panel_version) ??
+    (typeof dispute.panelVersion === "number" ? dispute.panelVersion : undefined) ??
+    asNumber(config?.panelVersion) ??
+    0;
   const threshold =
     dispute.approvalThreshold !== null && dispute.approvalThreshold !== undefined
       ? Number(dispute.approvalThreshold)
@@ -2081,63 +2005,98 @@ export async function handleApproved(
         ? Number(config.threshold)
         : null;
 
-  const nextCount = (typeof dispute.approvalCount === "number" && dispute.approvalCount >= 0
-    ? dispute.approvalCount
-    : currentApproved.length) + 1;
-  const nextApproved = [...currentApproved, arbitrator];
-  const wasRaised = dispute.status === "RAISED";
-  const nextStatus = wasRaised ? "UNDER_REVIEW" : dispute.status;
-  const underReviewAt = wasRaised ? new Date() : (dispute.underReviewAt ?? new Date());
+  const ledger = event?.ledger ?? null;
+  const closedAt = event?.ledgerClosedAt ? new Date(event.ledgerClosedAt) : null;
+  const approvedAt =
+    closedAt && !Number.isNaN(closedAt.getTime()) ? closedAt : new Date();
+  const clientShare = asBigInt(data.client_share) ?? 0n;
+  const freelancerShare = asBigInt(data.freelancer_share) ?? 0n;
+  const eventId =
+    event?.id ?? `${ledger ?? 0}-approved-${disputeId}-${panelVersion}-${arbitrator}`;
 
-  const updateData: Record<string, unknown> = {
-    status: nextStatus,
-    approvalCount: nextCount,
-    approvedBy: nextApproved,
-    approvalThreshold: threshold,
-    panelVersion,
-    underReviewAt,
-    ...(event
-      ? {
-          lastApprovalEventId: event.id ?? dispute.lastApprovalEventId ?? null,
-          lastApprovalLedger: event.ledger,
-          lastApprovalTxHash: event.txHash ?? null,
-        }
-      : {}),
-  };
+  if (!duplicateVote) {
+    const nextCount =
+      (typeof dispute.approvalCount === "number" && dispute.approvalCount >= 0
+        ? dispute.approvalCount
+        : currentApproved.length) + 1;
+    const nextApproved = [...currentApproved, arbitrator];
+    const wasRaised = dispute.status === "RAISED";
+    const nextStatus = wasRaised ? "UNDER_REVIEW" : dispute.status;
+    const underReviewAt = wasRaised ? new Date() : (dispute.underReviewAt ?? new Date());
 
-  try {
-    if (typeof disputeModel.update === "function") {
-      await disputeModel.update({ where: { id: dispute.id }, data: updateData });
-    } else if (typeof disputeModel.updateMany === "function") {
-      await disputeModel.updateMany({ where: { id: dispute.id }, data: updateData });
+    const updateData: Record<string, unknown> = {
+      status: nextStatus,
+      approvalCount: nextCount,
+      approvedBy: nextApproved,
+      approvalThreshold: threshold,
+      panelVersion,
+      underReviewAt,
+      ...(event
+        ? {
+            lastApprovalEventId: event.id ?? dispute.lastApprovalEventId ?? null,
+            lastApprovalLedger: event.ledger,
+            lastApprovalTxHash: event.txHash ?? null,
+          }
+        : {}),
+    };
+
+    try {
+      if (typeof disputeModel.update === "function") {
+        await disputeModel.update({ where: { id: dispute.id }, data: updateData });
+      } else if (typeof disputeModel.updateMany === "function") {
+        await disputeModel.updateMany({ where: { id: dispute.id }, data: updateData });
+      }
+    } catch (err) {
+      console.error("[indexer] could not update dispute approval progress", err);
+      throw err;
     }
-  } catch (err) {
-    console.error("[indexer] could not update dispute approval progress", err);
-    throw err;
+
+    const escrowId = dispute.job?.escrowId ?? dispute.escrowId ?? null;
+    if (escrowId !== null && escrowId !== undefined) {
+      await notifyParticipants(
+        BigInt(escrowId),
+        "DISPUTED",
+        "Dispute Approval Recorded",
+        `An arbitrator approved the dispute split (${nextCount}${threshold !== null ? `/${threshold}` : ""}).`,
+        store.job as any,
+        {
+          dedupeKey: event?.id
+            ? `dispute-approval:${dispute.id}:${event.id}`
+            : `dispute-approval:${dispute.id}:${panelVersion}:${arbitrator}`,
+          store,
+        },
+      );
+    }
   }
 
   const approvalModel = store.disputeApproval;
   if (approvalModel) {
+    const common = {
+      clientShare: clientShare.toString(),
+      freelancerShare: freelancerShare.toString(),
+      eventId,
+      txHash: event?.txHash ?? null,
+      ledger: ledger !== null ? BigInt(ledger) : null,
+      approvedAt,
+    };
     const approvalRow = {
       disputeId: dispute.id,
-      arbitratorAddress: arbitrator,
+      arbitrator,
       panelVersion,
-      eventId: event?.id ?? null,
-      ledger: event?.ledger ?? null,
-      txHash: event?.txHash ?? null,
+      ...common,
     };
     try {
       if (typeof approvalModel.upsert === "function") {
         await approvalModel.upsert({
           where: {
-            disputeId_panelVersion_arbitratorAddress: {
+            disputeId_panelVersion_arbitrator: {
               disputeId: dispute.id,
               panelVersion,
-              arbitratorAddress: arbitrator,
+              arbitrator,
             },
           },
           create: approvalRow,
-          update: {},
+          update: common,
         });
       } else if (typeof approvalModel.create === "function") {
         await approvalModel.create({ data: approvalRow });
@@ -2147,23 +2106,6 @@ export async function handleApproved(
         console.error("[indexer] could not persist dispute approval vote", err);
       }
     }
-  }
-
-  const escrowId = dispute.job?.escrowId ?? dispute.escrowId ?? null;
-  if (escrowId !== null && escrowId !== undefined) {
-    await notifyParticipants(
-      BigInt(escrowId),
-      "DISPUTED",
-      "Dispute Approval Recorded",
-      `An arbitrator approved the dispute split (${nextCount}${threshold !== null ? `/${threshold}` : ""}).`,
-      store.job as any,
-      {
-        dedupeKey: event?.id
-          ? `dispute-approval:${dispute.id}:${event.id}`
-          : `dispute-approval:${dispute.id}:${panelVersion}:${arbitrator}`,
-        store,
-      },
-    );
   }
 }
 
