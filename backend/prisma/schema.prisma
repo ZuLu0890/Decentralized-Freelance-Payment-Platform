@@ -73,6 +73,7 @@ model Job {
   /// here, and a job paying a SAC stores that SAC's units.
   totalAmount Decimal     @db.Decimal(36, 18)
   milestones  Milestone[]
+  milestoneUpdates MilestoneUpdate[]
   disputes    Dispute[]
   ratings     Rating[]
   savedBy     SavedJob[]
@@ -146,11 +147,52 @@ model Milestone {
 
   deliverables Deliverable[]
   releases     MilestoneRelease[]
+  /// Pending on-chain milestone updates targeting this milestone (#497).
+  pendingUpdates MilestoneUpdate[]
 
   // Every `include: { milestones: true }` (job list/detail, escrow routes,
   // indexer milestone-release handling) joins on jobId.
   @@unique([jobId, index])
   @@index([jobId])
+}
+
+/// A pending on-chain `update_milestones` intent (#497). DB milestone rows are
+/// never rewritten optimistically: the intent is recorded first, and the
+/// milestone values are only activated once the transaction is confirmed
+/// on-chain (by tx hash / event / state verification).
+model MilestoneUpdate {
+  id                String                @id @default(cuid())
+  jobId             String
+  job               Job                   @relation(fields: [jobId], references: [id], onDelete: Cascade)
+  /// Optional link to the milestone being updated (null for full-set updates).
+  milestoneId       String?
+  milestone         Milestone?            @relation(fields: [milestoneId], references: [id], onDelete: SetNull)
+  /// Client-supplied signed transaction hash; unique so retries are idempotent.
+  txHash            String?               @unique
+  /// Client-supplied idempotency/intent key; unique so retries are idempotent.
+  intentId          String?               @unique
+  /// Requested milestone payload (amounts as base-unit strings, deadlines ISO).
+  payload           Json
+  status            MilestoneUpdateStatus @default(PENDING)
+  failureReason     String?
+  /// On-chain provenance recorded at confirmation time.
+  confirmedLedger   Int?
+  confirmedTxHash   String?
+  confirmedEventId  String?
+  requestedByAddress String?
+  createdAt         DateTime              @default(now())
+  updatedAt         DateTime              @updatedAt
+  confirmedAt       DateTime?
+
+  @@index([jobId, status])
+  @@index([milestoneId])
+}
+
+enum MilestoneUpdateStatus {
+  PENDING
+  CONFIRMED
+  FAILED
+  REJECTED
 }
 
 /// One `milestone_released` / `milestone_reclaimed` application, keyed by the
@@ -443,15 +485,23 @@ model IndexerCursor {
 }
 
 /// Durable claim that an event was applied, keyed by the stable event id, so
-/// replay across restarts is idempotent (#504).
+/// replay across restarts is idempotent (#504). The composite unique identity
+/// (contract/ledger/tx hash/event index/topic) prevents duplicate business side
+/// effects across retries and multiple indexer instances (#500).
 model IndexerProcessedEvent {
   id          String   @id
   ledger      Int
   eventName   String?
+  contractId  String?
+  txHash      String?
+  eventIndex  Int?
+  topic       String?
   processedAt DateTime @default(now())
   ownerId     String?
 
+  @@unique([contractId, ledger, txHash, eventIndex, topic])
   @@index([ledger])
+  @@index([txHash])
 }
 
 /// Per-contract, per-network leader lease for the indexer (#504).
